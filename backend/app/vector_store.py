@@ -1,5 +1,6 @@
 import hashlib
 import os
+import time
 from pathlib import Path
 from threading import Lock
 
@@ -40,14 +41,25 @@ class VectorStore:
 
     def _embed(self, texts: list[str], task_type: str) -> list[list[float]]:
         vectors: list[list[float]] = []
-        for start in range(0, len(texts), 100):
-            batch = texts[start : start + 100]
-            response = self.genai_client.models.embed_content(
-                model=self.model_name,
-                contents=batch,
-                config=types.EmbedContentConfig(task_type=task_type),
-            )
-            vectors.extend([item.values for item in response.embeddings])
+        batch_size = 50
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start : start + batch_size]
+            for attempt in range(4):
+                try:
+                    response = self.genai_client.models.embed_content(
+                        model=self.model_name,
+                        contents=batch,
+                        config=types.EmbedContentConfig(task_type=task_type),
+                    )
+                    vectors.extend([item.values for item in response.embeddings])
+                    break
+                except Exception as exc:
+                    if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                        if attempt == 3:
+                            raise
+                        time.sleep(35)
+                    else:
+                        raise
         return vectors
 
     @property
