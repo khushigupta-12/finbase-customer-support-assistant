@@ -1,70 +1,51 @@
-import hashlib
-import os
-import time
+import math
+import re
+from collections import Counter
 from pathlib import Path
 from threading import Lock
-
-import chromadb
-from google import genai
-from google.genai import types
 
 from app.chunking import chunk_pages
 from app.document_loader import load_pdf_pages
 
-_COLLECTION_NAME = "finbase_financial_knowledge"
-_EMBEDDING_MODEL = "gemini-embedding-001"
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _tokenize(text: str) -> list[str]:
+    return _TOKEN_RE.findall(text.lower())
 
 
 class VectorStore:
-    def __init__(self, path: Path, model_name: str = _EMBEDDING_MODEL):
+    def __init__(self, path: Path, model_name: str = "tfidf"):
         path.mkdir(parents=True, exist_ok=True)
-        self.client = chromadb.PersistentClient(path=str(path))
-        self.collection = self.client.get_or_create_collection(
-            name=_COLLECTION_NAME,
-            metadata={"hnsw:space": "cosine"},
-        )
-        self.model_name = model_name if model_name.startswith("gemini-embedding") else _EMBEDDING_MODEL
-        self._genai_client: genai.Client | None = None
-        self._model_lock = Lock()
+        self.path = path
+        self.model_name = model_name
         self._index_lock = Lock()
-
-    @property
-    def genai_client(self) -> genai.Client:
-        if self._genai_client is None:
-            with self._model_lock:
-                if self._genai_client is None:
-                    api_key = os.getenv("GEMINI_API_KEY")
-                    if not api_key:
-                        raise RuntimeError("GEMINI_API_KEY is not configured.")
-                    self._genai_client = genai.Client(api_key=api_key)
-        return self._genai_client
-
-    def _embed(self, texts: list[str], task_type: str) -> list[list[float]]:
-        vectors: list[list[float]] = []
-        batch_size = 50
-        for start in range(0, len(texts), batch_size):
-            batch = texts[start : start + batch_size]
-            for attempt in range(4):
-                try:
-                    response = self.genai_client.models.embed_content(
-                        model=self.model_name,
-                        contents=batch,
-                        config=types.EmbedContentConfig(task_type=task_type),
-                    )
-                    vectors.extend([item.values for item in response.embeddings])
-                    break
-                except Exception as exc:
-                    if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
-                        if attempt == 3:
-                            raise
-                        time.sleep(35)
-                    else:
-                        raise
-        return vectors
+        self._documents: list[dict] = []
+        self._idf: dict[str, float] = {}
+        self._vectors: list[dict[str, float]] = []
 
     @property
     def count(self) -> int:
-        return self.collection.count()
+        return len(self._documents)
+
+    def _build_vector(self, tokens: list[str]) -> dict[str, float]:
+        if not tokens:
+            return {}
+        counts = Counter(tokens)
+        total = len(tokens)
+        vec: dict[str, float] = {}
+        norm_sq = 0.0
+        for term, freq in counts.items():
+            idf = self._idf.get(term)
+            if idf is None:
+                continue
+            weight = (freq / total) * idf
+            vec[term] = weight
+            norm_sq += weight * weight
+        if norm_sq == 0.0:
+            return {}
+        norm = math.sqrt(norm_sq)
+        return {term: w / norm for term, w in vec.items()}
 
     def ensure_indexed(self, data_dir: Path) -> int:
         """Index all configured source PDFs once, on first use of an empty store."""
@@ -77,36 +58,43 @@ class VectorStore:
             chunks = chunk_pages(pages)
             if not chunks:
                 return 0
-            texts = [item["text"] for item in chunks]
-            embeddings = self._embed(texts, task_type="RETRIEVAL_DOCUMENT")
-            ids, metadatas = [], []
-            for index, chunk in enumerate(chunks):
-                metadata = chunk["metadata"]
-                digest = hashlib.sha256(texts[index].encode("utf-8")).hexdigest()[:16]
-                ids.append(f"{metadata['source']}:{metadata['page']}:{index}:{digest}")
-                metadatas.append(metadata)
-            for start in range(0, len(chunks), 400):
-                end = start + 400
-                self.collection.add(
-                    ids=ids[start:end],
-                    documents=texts[start:end],
-                    metadatas=metadatas[start:end],
-                    embeddings=embeddings[start:end],
-                )
+
+            tokenized_docs = [_tokenize(item["text"]) for item in chunks]
+            num_docs = len(tokenized_docs)
+            doc_freq: Counter[str] = Counter()
+            for tokens in tokenized_docs:
+                doc_freq.update(set(tokens))
+
+            self._idf = {
+                term: math.log((1 + num_docs) / (1 + df)) + 1.0
+                for term, df in doc_freq.items()
+            }
+            self._vectors = [self._build_vector(tokens) for tokens in tokenized_docs]
+            self._documents = chunks
             return self.count
 
     def search(self, query: str, top_k: int = 4) -> list[dict]:
         if not self.count:
             return []
-        query_embedding = self._embed([query], task_type="RETRIEVAL_QUERY")[0]
-        result = self.collection.query(
-            query_embeddings=[query_embedding],
-            n_results=min(top_k, self.count),
-            include=["documents", "metadatas", "distances"],
-        )
+        q_vec = self._build_vector(_tokenize(query))
+        if not q_vec:
+            return []
+
+        scored: list[tuple[float, int]] = []
+        for idx, doc_vec in enumerate(self._vectors):
+            sim = sum(weight * doc_vec.get(term, 0.0) for term, weight in q_vec.items())
+            distance = max(0.0, 1.0 - sim)
+            scored.append((distance, idx))
+
+        scored.sort(key=lambda item: item[0])
         matches = []
-        for document, metadata, distance in zip(
-            result["documents"][0], result["metadatas"][0], result["distances"][0]
-        ):
-            matches.append({"text": document, "metadata": metadata, "distance": float(distance)})
+        for distance, idx in scored[: min(top_k, self.count)]:
+            chunk = self._documents[idx]
+            matches.append(
+                {
+                    "text": chunk["text"],
+                    "metadata": chunk["metadata"],
+                    "distance": float(distance),
+                }
+            )
         return matches
