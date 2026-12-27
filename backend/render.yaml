@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: finbase-support-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    disk:
+      name: finbase-chroma-data
+      mountPath: /opt/render/project/src/backend/vector_store
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: DATA_DIR
+        value: data
+      - key: VECTOR_STORE_DIR
+        value: /opt/render/project/src/backend/vector_store
